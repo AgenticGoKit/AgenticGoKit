@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/agenticgokit/agenticgokit/internal/llm"
 	"github.com/agenticgokit/agenticgokit/internal/observability"
 )
 
@@ -68,7 +69,12 @@ type Option func(*Config)
 
 // WithLLM configures the LLM provider and model
 func WithLLM(provider, model string) Option {
+	var mock llm.ModelProvider
+	if provider == string(llm.ProviderTypeMock) {
+		mock, _ = llm.LookupMockProvider(model)
+	}
 	return func(c *Config) {
+		c.LLM.mockProvider = mock
 		c.LLM.Provider = provider
 		c.LLM.Model = model
 	}
@@ -156,6 +162,15 @@ func WithContextAware() MemoryOption {
 			mc.Options = make(map[string]string)
 		}
 		mc.Options["context_aware"] = "true"
+	}
+}
+
+// WithMemoryInstance injects a pre-constructed Memory instance directly,
+// bypassing provider and embedder initialization.
+func WithMemoryInstance(mem Memory) MemoryOption {
+	return func(mc *MemoryConfig) {
+		mc.Enabled = true
+		mc.Instance = mem
 	}
 }
 
@@ -277,6 +292,19 @@ func WithReasoningConfig(maxIterations int, continueOnToolUse bool) ToolOption {
 			tc.Reasoning.Enabled = true
 			tc.Reasoning.MaxIterations = maxIterations
 			tc.Reasoning.ContinueOnToolUse = continueOnToolUse
+		}
+	}
+}
+
+// WithCustomTools registers pre-constructed Tool instances directly on the agent.
+// Custom tools override any globally registered internal tools with the same name.
+func WithCustomTools(tools ...Tool) ToolOption {
+	return func(tc *ToolsConfig) {
+		tc.Enabled = true
+		for _, tool := range tools {
+			if tool != nil {
+				tc.CustomTools = append(tc.CustomTools, tool)
+			}
 		}
 	}
 }
@@ -671,12 +699,26 @@ func (b *streamlinedBuilder) Clone() Builder {
 			ragConfig := *b.config.Memory.RAG
 			memConfig.RAG = &ragConfig
 		}
+		if b.config.Memory.Options != nil {
+			memConfig.Options = make(map[string]string, len(b.config.Memory.Options))
+			for k, v := range b.config.Memory.Options {
+				memConfig.Options[k] = v
+			}
+		}
 		newConfig.Memory = &memConfig
 	}
 
 	// Deep copy tools config if exists
 	if b.config.Tools != nil {
 		toolsConfig := *b.config.Tools
+		if b.config.Tools.Reasoning != nil {
+			reasoningConfig := *b.config.Tools.Reasoning
+			toolsConfig.Reasoning = &reasoningConfig
+		}
+		if b.config.Tools.CustomTools != nil {
+			toolsConfig.CustomTools = make([]Tool, len(b.config.Tools.CustomTools))
+			copy(toolsConfig.CustomTools, b.config.Tools.CustomTools)
+		}
 		newConfig.Tools = &toolsConfig
 	}
 

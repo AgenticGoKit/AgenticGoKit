@@ -32,6 +32,7 @@ Explore the main features:
 - [Observability](./observability.md) - Distributed tracing and structured logging
 
 ### Advanced Topics
+- [Testing Agents](./testing-agents.md) - Deterministic unit testing with `v1beta/agenttest`
 - [Error Handling](./error-handling.md) - Error patterns and best practices
 - [Performance](./performance.md) - Optimization tips and performance tuning
 - [Troubleshooting](./troubleshooting.md) - Common issues and solutions
@@ -164,6 +165,7 @@ v1beta/
 ├── configuration.md
 ├── custom-handlers.md
 ├── tool-integration.md
+├── testing-agents.md
 ├── error-handling.md
 ├── performance.md
 ├── troubleshooting.md

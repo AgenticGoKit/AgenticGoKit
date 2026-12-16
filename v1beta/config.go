@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/agenticgokit/agenticgokit/internal/llm"
 )
 
 // =============================================================================
@@ -55,6 +56,8 @@ type LLMConfig struct {
 	Modalities  []string `toml:"modalities,omitempty"`   // Supported modalities (text, image, audio, video)
 	OutputTypes []string `toml:"output_types,omitempty"` // Desired output types
 
+	// Keep a weakly registered mock alive until the factory resolves it.
+	mockProvider llm.ModelProvider
 }
 
 // MemoryConfig contains memory and RAG configuration
@@ -64,6 +67,7 @@ type MemoryConfig struct {
 	Connection string            `toml:"connection"` // Connection string
 	RAG        *RAGConfig        `toml:"rag,omitempty"`
 	Options    map[string]string `toml:"options,omitempty"`
+	Instance   Memory            `toml:"-" json:"-"` // Optional pre-constructed Memory instance
 }
 
 // RAGConfig contains RAG-specific settings
@@ -86,6 +90,7 @@ type ToolsConfig struct {
 	Cache            *CacheConfig          `toml:"cache,omitempty"`
 	CircuitBreaker   *CircuitBreakerConfig `toml:"circuit_breaker,omitempty"`
 	Reasoning        *ReasoningConfig      `toml:"reasoning,omitempty"` // Agent reasoning/continuation settings
+	CustomTools      []Tool                `toml:"-" json:"-"`          // Optional directly injected Tool instances
 }
 
 // ReasoningConfig controls whether the agent uses continuation loops for reasoning
@@ -692,7 +697,7 @@ func validateLLMProvider(llm LLMConfig) *ValidationError {
 func validateMemoryConfig(memory *MemoryConfig) []ValidationError {
 	var errors []ValidationError
 
-	if memory.Provider == "" {
+	if memory.Provider == "" && memory.Instance == nil {
 		errors = append(errors, ValidationError{
 			Field:      "memory.provider",
 			Message:    "Memory provider is required",
@@ -1017,6 +1022,7 @@ func MergeConfigs(configs ...*Config) *Config {
 		}
 		if config.LLM.Model != "" {
 			result.LLM.Model = config.LLM.Model
+			result.LLM.mockProvider = config.LLM.mockProvider
 		}
 		if config.LLM.Temperature != 0 {
 			result.LLM.Temperature = config.LLM.Temperature
@@ -1095,6 +1101,14 @@ func CloneConfig(config *Config) *Config {
 				mcpClone.Cache = &cacheClone
 			}
 			toolsClone.MCP = &mcpClone
+		}
+		if config.Tools.Reasoning != nil {
+			reasoningClone := *config.Tools.Reasoning
+			toolsClone.Reasoning = &reasoningClone
+		}
+		if config.Tools.CustomTools != nil {
+			toolsClone.CustomTools = make([]Tool, len(config.Tools.CustomTools))
+			copy(toolsClone.CustomTools, config.Tools.CustomTools)
 		}
 		clone.Tools = &toolsClone
 	}

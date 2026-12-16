@@ -1691,7 +1691,9 @@ func (w *basicWorkflow) executeLoop(ctx context.Context, input string) ([]StepRe
 // executeStep executes a single workflow step
 func (w *basicWorkflow) executeStep(ctx context.Context, step *WorkflowStep, input string) StepResult {
 	startTime := time.Now()
+	w.context.mu.Lock()
 	w.context.CurrentStep = step.Name
+	w.context.mu.Unlock()
 
 	// Inject shared memory into context so agent can access it
 	if w.memory != nil {

@@ -473,12 +473,17 @@ func CreateProviderFromConfig(config ProviderConfig) (ModelProvider, error) {
 	return DefaultFactory.CreateProvider(config)
 }
 
-// createMockProvider creates a simple mock provider for tests
+// createMockProvider creates a mock provider for tests.
+// If a custom mock provider is registered for config.Model, it is returned;
+// otherwise it falls back to the default deterministic MockAdapter.
 func (f *ProviderFactory) createMockProvider(config ProviderConfig) (ModelProvider, error) {
 	// Model name optional; defaults to "mock-model"
 	model := config.Model
 	if model == "" {
 		model = "mock-model"
+	}
+	if registered, ok := LookupMockProvider(model); ok {
+		return registered, nil
 	}
 	return NewMockAdapter(model), nil
 }

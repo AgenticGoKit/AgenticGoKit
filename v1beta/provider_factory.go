@@ -3,6 +3,7 @@ package v1beta
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -48,7 +49,9 @@ func createLLMProvider(config LLMConfig) (llm.ModelProvider, error) {
 
 	// Use the internal/llm factory to create the provider
 	factory := llm.NewProviderFactory()
-	return factory.CreateProvider(llmConfig)
+	provider, err := factory.CreateProvider(llmConfig)
+	runtime.KeepAlive(config.mockProvider)
+	return provider, err
 }
 
 // createMemoryProvider creates a Memory instance from MemoryConfig.
@@ -160,13 +163,29 @@ func createTools(config *ToolsConfig) ([]Tool, error) {
 
 	var allTools []Tool
 
-	// Step 1: Discover internal tools (always available)
+	// Track custom tool names so custom tools override same-named global internal tools
+	customNames := make(map[string]struct{}, len(config.CustomTools))
+	for _, t := range config.CustomTools {
+		if t != nil {
+			customNames[t.Name()] = struct{}{}
+		}
+	}
+
+	// Step 1: Discover internal tools (always available unless overridden by CustomTools)
 	internalTools, err := DiscoverInternalTools()
 	if err != nil {
 		// Log warning but continue - internal tools are optional
 		Logger().Warn().Err(err).Msg("Failed to discover internal tools")
 	} else if len(internalTools) > 0 {
-		allTools = append(allTools, internalTools...)
+		for _, t := range internalTools {
+			if t == nil {
+				continue
+			}
+			if _, overridden := customNames[t.Name()]; overridden {
+				continue
+			}
+			allTools = append(allTools, t)
+		}
 		Logger().Debug().Int("count", len(internalTools)).Msg("Discovered internal tools")
 	}
 
@@ -210,6 +229,13 @@ func createTools(config *ToolsConfig) ([]Tool, error) {
 			} else {
 				Logger().Warn().Msg("DiscoverMCPTools returned zero tools (check AutoRefreshTools config)")
 			}
+		}
+	}
+
+	// Step 3: Append directly injected custom tools
+	for _, t := range config.CustomTools {
+		if t != nil {
+			allTools = append(allTools, t)
 		}
 	}
 
