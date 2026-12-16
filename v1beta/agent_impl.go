@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/agenticgokit/agenticgokit/core"
@@ -109,6 +110,7 @@ type sessionMessage struct {
 
 // agentMetrics tracks runtime metrics for the agent
 type agentMetrics struct {
+	mu              sync.Mutex
 	totalRuns       int64
 	totalErrors     int64
 	totalDuration   time.Duration
@@ -161,51 +163,57 @@ func newRealAgent(config *Config, handler HandlerFunc) (Agent, error) {
 	}
 	agent.llmProvider = llmProvider
 
-	// Initialize memory configuration defaults if not present
-	if config.Memory == nil {
-		config.Memory = &MemoryConfig{
-			Enabled:  true,
-			Provider: "chromem",
-			RAG: &RAGConfig{
-				HistoryLimit:    10,
-				MaxTokens:       2000,
-				PersonalWeight:  0.3,
-				KnowledgeWeight: 0.7,
-			},
-		}
-	} else {
-		// If MemoryConfig is provided, ensure it's Enabled by default unless explicitly false
-		// Actually, we should probably just treat a non-nil MemoryConfig as wanting memory.
-		// But follow the Enabled flag if it's there.
-		// Simple fix: if a config is there, we default Enabled to true if not specified.
-		// Since we can't tell if it's explicitly false or just default, we'll assume
-		// if they provided a config object, they probably want it enabled.
-		config.Memory.Enabled = true
-
-		// Smart Default: If no embedding provider is specified, try to use the LLM provider
-		if config.Memory.Options == nil {
-			config.Memory.Options = make(map[string]string)
-		}
-		if _, ok := config.Memory.Options["embedding_provider"]; !ok {
-			config.Memory.Options["embedding_provider"] = config.LLM.Provider
-			if _, ok := config.Memory.Options["embedding_model"]; !ok {
-				config.Memory.Options["embedding_model"] = config.LLM.Model
-			}
-			if _, ok := config.Memory.Options["embedding_url"]; !ok {
-				config.Memory.Options["embedding_url"] = config.LLM.BaseURL
-			}
-			if _, ok := config.Memory.Options["embedding_api_key"]; !ok {
-				config.Memory.Options["embedding_api_key"] = config.LLM.APIKey
-			}
-		}
-	}
-
 	// Initialize memory provider
-	memoryProvider, err := createMemoryProvider(config.Memory)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create memory provider: %w", err)
+	if config.Memory != nil && config.Memory.Instance != nil {
+		config.Memory.Enabled = true
+		agent.memoryProvider = &v1betaMemoryCoreAdapter{mem: config.Memory.Instance}
+	} else {
+		// Initialize memory configuration defaults if not present
+		if config.Memory == nil {
+			config.Memory = &MemoryConfig{
+				Enabled:  true,
+				Provider: "chromem",
+				RAG: &RAGConfig{
+					HistoryLimit:    10,
+					MaxTokens:       2000,
+					PersonalWeight:  0.3,
+					KnowledgeWeight: 0.7,
+				},
+			}
+		} else {
+			// If MemoryConfig is provided, ensure it's Enabled by default unless explicitly false
+			// Actually, we should probably just treat a non-nil MemoryConfig as wanting memory.
+			// But follow the Enabled flag if it's there.
+			// Simple fix: if a config is there, we default Enabled to true if not specified.
+			// Since we can't tell if it's explicitly false or just default, we'll assume
+			// if they provided a config object, they probably want it enabled.
+			config.Memory.Enabled = true
+
+			// Smart Default: If no embedding provider is specified, try to use the LLM provider
+			if config.Memory.Options == nil {
+				config.Memory.Options = make(map[string]string)
+			}
+			if _, ok := config.Memory.Options["embedding_provider"]; !ok {
+				config.Memory.Options["embedding_provider"] = config.LLM.Provider
+				if _, ok := config.Memory.Options["embedding_model"]; !ok {
+					config.Memory.Options["embedding_model"] = config.LLM.Model
+				}
+				if _, ok := config.Memory.Options["embedding_url"]; !ok {
+					config.Memory.Options["embedding_url"] = config.LLM.BaseURL
+				}
+				if _, ok := config.Memory.Options["embedding_api_key"]; !ok {
+					config.Memory.Options["embedding_api_key"] = config.LLM.APIKey
+				}
+			}
+		}
+
+		// Initialize memory provider
+		memoryProvider, err := createMemoryProvider(config.Memory)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create memory provider: %w", err)
+		}
+		agent.memoryProvider = memoryProvider
 	}
-	agent.memoryProvider = memoryProvider
 
 	// Initialize tools if configured
 	if config.Tools != nil && config.Tools.Enabled {
@@ -260,6 +268,9 @@ func (a *realAgent) Memory() Memory {
 
 	if a.memoryProvider == nil {
 		return nil
+	}
+	if adapter, ok := a.memoryProvider.(*v1betaMemoryCoreAdapter); ok {
+		return adapter.mem
 	}
 	return &coreMemoryAdapter{mem: a.memoryProvider}
 }
@@ -626,6 +637,7 @@ func (a *realAgent) updateMetrics(startTime time.Time, hadError bool) {
 	}
 
 	duration := time.Since(startTime)
+	a.metrics.mu.Lock()
 	a.metrics.totalRuns++
 	if hadError {
 		a.metrics.totalErrors++
@@ -633,6 +645,7 @@ func (a *realAgent) updateMetrics(startTime time.Time, hadError bool) {
 	a.metrics.totalDuration += duration
 	a.metrics.averageDuration = time.Duration(int64(a.metrics.totalDuration) / a.metrics.totalRuns)
 	a.metrics.lastRunTime = startTime
+	a.metrics.mu.Unlock()
 }
 
 // RunWithOptions executes the agent with additional options.
@@ -2227,6 +2240,310 @@ func (a *coreMemoryAdapter) BuildContext(ctx context.Context, query string, opts
 // AddMessage adds a message to the chat history
 func (a *coreMemoryAdapter) AddMessage(ctx context.Context, role, content string) error {
 	return a.mem.AddMessage(ctx, role, content)
+}
+
+// v1betaMemoryCoreAdapter adapts a public v1beta.Memory instance to core.Memory
+// so injected memory implementations (such as v1beta/agenttest.Memory) work
+// transparently inside realAgent without requiring chromem or embedder setup.
+type v1betaMemoryCoreAdapter struct {
+	mem Memory
+	mu  sync.RWMutex
+	kv  map[string]any
+}
+
+var _ core.Memory = (*v1betaMemoryCoreAdapter)(nil)
+
+func (a *v1betaMemoryCoreAdapter) Store(ctx context.Context, content string, tags ...string) error {
+	var opts []StoreOption
+	if len(tags) > 0 && tags[0] != "" {
+		opts = append(opts, WithContentType(tags[0]))
+	}
+	if len(tags) > 1 && tags[1] != "" {
+		opts = append(opts, WithSource(tags[1]))
+	}
+	if len(tags) > 0 {
+		copied := make([]string, len(tags))
+		copy(copied, tags)
+		opts = append(opts, WithMetadata(map[string]interface{}{"tags": copied}))
+	}
+	return a.mem.Store(ctx, content, opts...)
+}
+
+func (a *v1betaMemoryCoreAdapter) Query(ctx context.Context, query string, limit ...int) ([]core.Result, error) {
+	var opts []QueryOption
+	if len(limit) > 0 && limit[0] > 0 {
+		opts = append(opts, WithLimit(limit[0]))
+	}
+	results, err := a.mem.Query(ctx, query, opts...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Result, len(results))
+	for i, r := range results {
+		out[i] = core.Result{
+			Content:   r.Content,
+			Score:     r.Score,
+			CreatedAt: r.Timestamp,
+		}
+	}
+	return out, nil
+}
+
+func (a *v1betaMemoryCoreAdapter) Remember(ctx context.Context, key string, value any) error {
+	a.mu.Lock()
+	if a.kv == nil {
+		a.kv = make(map[string]any)
+	}
+	a.kv[key] = value
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *v1betaMemoryCoreAdapter) Recall(ctx context.Context, key string) (any, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.kv == nil {
+		return nil, nil
+	}
+	return a.kv[key], nil
+}
+
+func (a *v1betaMemoryCoreAdapter) AddMessage(ctx context.Context, role, content string) error {
+	return a.mem.AddMessage(ctx, role, content)
+}
+
+func (a *v1betaMemoryCoreAdapter) GetHistory(ctx context.Context, limit ...int) ([]core.Message, error) {
+	if h, ok := a.mem.(interface {
+		GetHistory(context.Context, ...int) ([]SessionMessage, error)
+	}); ok {
+		msgs, err := h.GetHistory(ctx, limit...)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]core.Message, len(msgs))
+		for i, m := range msgs {
+			out[i] = core.Message{
+				Role:      m.Role,
+				Content:   m.Content,
+				CreatedAt: m.Timestamp,
+			}
+		}
+		return out, nil
+	}
+	if h, ok := a.mem.(interface {
+		GetHistory(context.Context, ...int) ([]core.Message, error)
+	}); ok {
+		return h.GetHistory(ctx, limit...)
+	}
+	return nil, nil
+}
+
+func (a *v1betaMemoryCoreAdapter) NewSession() string {
+	return a.mem.NewSession()
+}
+
+func (a *v1betaMemoryCoreAdapter) SetSession(ctx context.Context, sessionID string) context.Context {
+	return a.mem.SetSession(ctx, sessionID)
+}
+
+func (a *v1betaMemoryCoreAdapter) ClearSession(ctx context.Context) error {
+	if c, ok := a.mem.(interface {
+		ClearSession(context.Context) error
+	}); ok {
+		return c.ClearSession(ctx)
+	}
+	return nil
+}
+
+func (a *v1betaMemoryCoreAdapter) Close() error {
+	if c, ok := a.mem.(interface {
+		Close() error
+	}); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+func (a *v1betaMemoryCoreAdapter) IngestDocument(ctx context.Context, doc core.Document) error {
+	return a.mem.IngestDocument(ctx, Document{
+		ID:       doc.ID,
+		Content:  doc.Content,
+		Title:    doc.Title,
+		Source:   doc.Source,
+		Metadata: doc.Metadata,
+	})
+}
+
+func (a *v1betaMemoryCoreAdapter) IngestDocuments(ctx context.Context, docs []core.Document) error {
+	vDocs := make([]Document, len(docs))
+	for i, doc := range docs {
+		vDocs[i] = Document{
+			ID:       doc.ID,
+			Content:  doc.Content,
+			Title:    doc.Title,
+			Source:   doc.Source,
+			Metadata: doc.Metadata,
+		}
+	}
+	return a.mem.IngestDocuments(ctx, vDocs)
+}
+
+func (a *v1betaMemoryCoreAdapter) SearchKnowledge(ctx context.Context, query string, options ...core.SearchOption) ([]core.KnowledgeResult, error) {
+	cfg := core.SearchConfig{Limit: 5}
+	for _, opt := range options {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var qOpts []QueryOption
+	if cfg.Limit > 0 {
+		qOpts = append(qOpts, WithLimit(cfg.Limit))
+	}
+	if cfg.ScoreThreshold > 0 {
+		qOpts = append(qOpts, WithScoreThreshold(cfg.ScoreThreshold))
+	}
+	results, err := a.mem.SearchKnowledge(ctx, query, qOpts...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.KnowledgeResult, len(results))
+	for i, r := range results {
+		out[i] = core.KnowledgeResult{
+			Content:   r.Content,
+			Score:     r.Score,
+			Source:    r.Source,
+			Metadata:  r.Metadata,
+			CreatedAt: r.Timestamp,
+		}
+	}
+	return out, nil
+}
+
+func (a *v1betaMemoryCoreAdapter) SearchAll(ctx context.Context, query string, options ...core.SearchOption) (*core.HybridResult, error) {
+	start := time.Now()
+	cfg := core.SearchConfig{
+		Limit:            5,
+		IncludePersonal:  true,
+		IncludeKnowledge: true,
+	}
+	for _, opt := range options {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var qOpts []QueryOption
+	if cfg.Limit > 0 {
+		qOpts = append(qOpts, WithLimit(cfg.Limit))
+	}
+	if cfg.ScoreThreshold > 0 {
+		qOpts = append(qOpts, WithScoreThreshold(cfg.ScoreThreshold))
+	}
+
+	hybrid := &core.HybridResult{
+		Query: query,
+	}
+
+	if cfg.IncludePersonal {
+		personal, err := a.mem.Query(ctx, query, qOpts...)
+		if err != nil {
+			return nil, err
+		}
+		hybrid.PersonalMemory = make([]core.Result, len(personal))
+		for i, r := range personal {
+			hybrid.PersonalMemory[i] = core.Result{
+				Content:   r.Content,
+				Score:     r.Score,
+				CreatedAt: r.Timestamp,
+			}
+		}
+	}
+
+	if cfg.IncludeKnowledge {
+		knowledge, err := a.mem.SearchKnowledge(ctx, query, qOpts...)
+		if err != nil {
+			return nil, err
+		}
+		hybrid.Knowledge = make([]core.KnowledgeResult, len(knowledge))
+		for i, r := range knowledge {
+			hybrid.Knowledge[i] = core.KnowledgeResult{
+				Content:   r.Content,
+				Score:     r.Score,
+				Source:    r.Source,
+				Metadata:  r.Metadata,
+				CreatedAt: r.Timestamp,
+			}
+		}
+	}
+
+	hybrid.TotalResults = len(hybrid.PersonalMemory) + len(hybrid.Knowledge)
+	hybrid.SearchTime = time.Since(start)
+	return hybrid, nil
+}
+
+func (a *v1betaMemoryCoreAdapter) BuildContext(ctx context.Context, query string, options ...core.ContextOption) (*core.RAGContext, error) {
+	cfg := core.ContextConfig{}
+	for _, opt := range options {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	var cOpts []ContextOption
+	if cfg.MaxTokens > 0 {
+		cOpts = append(cOpts, WithMaxTokens(cfg.MaxTokens))
+	}
+	if cfg.PersonalWeight > 0 {
+		cOpts = append(cOpts, WithPersonalWeight(cfg.PersonalWeight))
+	}
+	if cfg.KnowledgeWeight > 0 {
+		cOpts = append(cOpts, WithKnowledgeWeight(cfg.KnowledgeWeight))
+	}
+
+	ragCtx, err := a.mem.BuildContext(ctx, query, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	if ragCtx == nil {
+		return nil, nil
+	}
+
+	out := &core.RAGContext{
+		Query:       query,
+		ContextText: FormatRAGContext(ragCtx, cfg.FormatTemplate),
+		Sources:     append([]string(nil), ragCtx.SourceAttribution...),
+		TokenCount:  ragCtx.TotalTokens,
+		Timestamp:   time.Now(),
+	}
+	out.PersonalMemory = make([]core.Result, len(ragCtx.PersonalMemory))
+	for i, r := range ragCtx.PersonalMemory {
+		out.PersonalMemory[i] = core.Result{
+			Content:   r.Content,
+			Score:     r.Score,
+			CreatedAt: r.Timestamp,
+		}
+	}
+	out.Knowledge = make([]core.KnowledgeResult, len(ragCtx.KnowledgeBase))
+	for i, r := range ragCtx.KnowledgeBase {
+		out.Knowledge[i] = core.KnowledgeResult{
+			Content:   r.Content,
+			Score:     r.Score,
+			Source:    r.Source,
+			Metadata:  r.Metadata,
+			CreatedAt: r.Timestamp,
+		}
+	}
+	for _, h := range ragCtx.ChatHistory {
+		role := "user"
+		content := h
+		if idx := strings.Index(h, ":"); idx > 0 {
+			role = strings.TrimSpace(h[:idx])
+			content = strings.TrimSpace(h[idx+1:])
+		}
+		out.ChatHistory = append(out.ChatHistory, core.Message{
+			Role:    role,
+			Content: content,
+		})
+	}
+	return out, nil
 }
 
 // truncateDebug truncates a string for debug logging purposes
